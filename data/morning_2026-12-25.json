@@ -1,6 +1,8 @@
 {
   "run_date": "2026-12-25",
   "mode": "morning",
-  "status": "TEST_OK",
-  "note": "Pipeline connected. Ready for live odds logic."
+  "slate_cap": 20,
+  "total_picks": 0,
+  "degraded": true,
+  "picks": []
 }
