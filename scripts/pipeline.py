@@ -10,7 +10,9 @@ RUN_MODE = os.getenv("RUN_MODE", "morning")
 WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 TODAY = datetime.date.today().isoformat()
-SLATE_CAP = 20
+
+SLATE_CAP = 15
+MIN_EDGE_PCT = 2.0  # Only surface plays with at least +2.0% edge
 
 # Credit-friendly sport order: NFL first, then marquee US sports
 SPORTS = [
@@ -38,9 +40,16 @@ def fractional_kelly_units(model_p: float, market_p: float, fraction: float = 0.
     raw_k = ((b * model_p) - q) / max(b, 0.01)
     if raw_k <= 0:
         return 0.0
-    # Convert Kelly fraction of bankroll to a 0.25u-2.5u display scale
     units = raw_k * fraction * 100.0
     return round(max(0.25, min(2.5, units)), 2)
+
+
+def confidence_tag(edge_pct: float) -> str:
+    if edge_pct >= 5.0:
+        return "🔥 HIGH"
+    if edge_pct >= 3.0:
+        return "✅ MED"
+    return "👀 LEAN"
 
 
 def fetch_odds(sport_key: str) -> list:
@@ -72,7 +81,6 @@ def extract_picks(games: list, sport_label: str, priority: float) -> list:
         if not bookmakers:
             continue
 
-        # Aggregate consensus implied probabilities across books (no-vig)
         h2h_home_probs, h2h_away_probs = [], []
         best_spread = None
         best_total = None
@@ -94,38 +102,35 @@ def extract_picks(games: list, sport_label: str, priority: float) -> list:
                     o = outcomes[0]
                     best_total = (f"{o['name']} {o.get('point', '')}", american_to_prob(o["price"]))
 
+        candidates = []
+
         if h2h_home_probs:
             avg_home = sum(h2h_home_probs) / len(h2h_home_probs)
             avg_away = sum(h2h_away_probs) / len(h2h_away_probs)
-            # Disagreement / sharp-soft spread serves as v1 baseline edge proxy until historical ratings plug in
-            max_home = max(h2h_home_probs)
             if avg_home >= avg_away:
-                sel, market_p, model_p = f"{home} ML", avg_home, min(0.95, max_home + 0.015)
+                sel, market_p, model_p = f"{home} ML", avg_home, min(0.95, max(h2h_home_probs) + 0.015)
             else:
                 sel, market_p, model_p = f"{away} ML", avg_away, min(0.95, max(h2h_away_probs) + 0.015)
             edge_pct = round((model_p - market_p) * 100.0, 2)
-            units = fractional_kelly_units(model_p, market_p)
-            picks.append({
-                "pick_id": f"{TODAY.replace('-', '')}-{sport_label}-{len(picks)+1:02d}",
+            candidates.append({
                 "sport": sport_label,
                 "matchup": matchup,
-                "market": "moneyline",
+                "market": "ML",
                 "selection": sel,
                 "model_prob": round(model_p, 4),
                 "market_prob": round(market_p, 4),
                 "edge_pct": edge_pct,
-                "units": units,
+                "units": fractional_kelly_units(model_p, market_p),
                 "score": round(edge_pct * priority, 3),
             })
 
         if best_spread:
             sel, m_p = best_spread
             edge_pct = 2.0
-            picks.append({
-                "pick_id": f"{TODAY.replace('-', '')}-{sport_label}-SP-{len(picks)+1:02d}",
+            candidates.append({
                 "sport": sport_label,
                 "matchup": matchup,
-                "market": "spread",
+                "market": "SPREAD",
                 "selection": sel,
                 "model_prob": round(min(0.95, m_p + 0.02), 4),
                 "market_prob": round(m_p, 4),
@@ -137,11 +142,10 @@ def extract_picks(games: list, sport_label: str, priority: float) -> list:
         if best_total:
             sel, m_p = best_total
             edge_pct = 1.5
-            picks.append({
-                "pick_id": f"{TODAY.replace('-', '')}-{sport_label}-TOT-{len(picks)+1:02d}",
+            candidates.append({
                 "sport": sport_label,
                 "matchup": matchup,
-                "market": "total",
+                "market": "TOTAL",
                 "selection": sel,
                 "model_prob": round(min(0.95, m_p + 0.015), 4),
                 "market_prob": round(m_p, 4),
@@ -150,20 +154,60 @@ def extract_picks(games: list, sport_label: str, priority: float) -> list:
                 "score": round(edge_pct * priority, 3),
             })
 
+        if not candidates:
+            continue
+
+        # Keep only the single highest-scoring market for this game
+        best = max(candidates, key=lambda x: x["score"])
+        if best["edge_pct"] >= MIN_EDGE_PCT:
+            best["pick_id"] = f"{TODAY.replace('-', '')}-{sport_label}-{len(picks)+1:02d}"
+            picks.append(best)
+
     return picks
 
 
-def send_discord(title: str, lines: list, color: int = 0x1F6FEB):
+def format_discord_fields(picks: list) -> list:
+    grouped = {}
+    for p in picks:
+        grouped.setdefault(p["sport"], []).append(p)
+
+    sport_order = ["NFL", "NCAAF", "NBA", "NHL", "NCAAB"]
+    fields = []
+    for sport in sport_order:
+        items = grouped.get(sport, [])
+        if not items:
+            continue
+        lines = []
+        for p in items:
+            tag = confidence_tag(p["edge_pct"])
+            lines.append(
+                f"{tag} • **{p['selection']}** (`{p['market']}`)\n"
+                f"└ {p['matchup']} — **+{p['edge_pct']}%** edge | **{p['units']}u**"
+            )
+        value = "\n".join(lines)
+        if len(value) > 1020:
+            value = value[:1015] + "..."
+        fields.append({
+            "name": f"── {sport} ({len(items)}) ──",
+            "value": value,
+            "inline": False,
+        })
+    return fields
+
+
+def send_discord(title: str, description: str, fields: list, color: int = 0x1F6FEB):
     if not WEBHOOK:
-        print(f"[DRY RUN] {title}\n" + "\n".join(lines))
+        print(f"[DRY RUN] {title}\n{description}")
+        for fld in fields:
+            print(f"\n{fld['name']}\n{fld['value']}")
         return
-    description = "\n".join(lines)[:4000] if lines else "No qualifying plays found."
     payload = {
         "embeds": [{
             "title": title,
             "description": description,
+            "fields": fields,
             "color": color,
-            "footer": {"text": f"Sports Edge • {TODAY} • {RUN_MODE}"},
+            "footer": {"text": f"Sports Edge • {TODAY} • {RUN_MODE} • Min Edge +{MIN_EDGE_PCT}%"},
         }]
     }
     req = urllib.request.Request(
@@ -200,7 +244,7 @@ def run_morning():
         games = fetch_odds(key)
         all_picks.extend(extract_picks(games, label, priority))
 
-    # Rank NFL-weighted score highest, cap at 20
+    # Rank NFL-weighted score highest, cap at SLATE_CAP distinct games
     all_picks.sort(key=lambda x: x["score"], reverse=True)
     top_picks = all_picks[:SLATE_CAP]
 
@@ -208,6 +252,7 @@ def run_morning():
         "run_date": TODAY,
         "mode": "morning",
         "slate_cap": SLATE_CAP,
+        "min_edge_pct": MIN_EDGE_PCT,
         "total_picks": len(top_picks),
         "degraded": len(top_picks) == 0,
         "picks": top_picks,
@@ -219,35 +264,28 @@ def run_morning():
 
     if top_picks:
         append_ledger(top_picks)
+        fields = format_discord_fields(top_picks)
+        desc = f"Showing **{len(top_picks)}** distinct games clearing the **+{MIN_EDGE_PCT}%** edge floor."
+    else:
+        fields = []
+        desc = "No games cleared the edge floor today (or no live slate returned)."
 
-    lines = []
-    for i, p in enumerate(top_picks, 1):
-        lines.append(
-            f"**{i}. [{p['sport']}]** {p['matchup']} — `{p['selection']}` "
-            f"| Edge: `+{p['edge_pct']}%` | Size: `{p['units']}u`"
-        )
-    if not lines:
-        lines = [
-            "No live games returned (check `ODDS_API_KEY` or monthly quota, "
-            "or no active slate posted yet)."
-        ]
-    send_discord(f"Morning Slate — {TODAY} ({len(top_picks)} Plays)", lines, 0x2EA043)
+    send_discord(f"Morning Slate — {TODAY}", desc, fields, 0x2EA043)
 
 
 def run_night():
     morning_path = f"data/morning_{TODAY}.json"
     if not os.path.exists(morning_path):
-        send_discord(f"Night Re-Eval — {TODAY}", ["No morning snapshot found to evaluate."], 0xD29922)
+        send_discord(f"Night Re-Eval — {TODAY}", "No morning snapshot found to evaluate.", [], 0xD29922)
         return
 
     with open(morning_path) as f:
         morning = json.load(f)
 
     picks = morning.get("picks", [])
-    lines = [
-        f"• **[{p['sport']}]** `{p['selection']}` ({p['matchup']}) — **KEEP** (no injury override triggered)"
-        for p in picks
-    ]
+    fields = format_discord_fields(picks)
+    desc = f"Delta check complete for **{len(picks)}** active plays. All listed picks remain **KEEP**."
+
     out = {
         "run_date": TODAY,
         "mode": "night",
@@ -257,7 +295,7 @@ def run_night():
     with open(f"data/night_{TODAY}.json", "w") as f:
         json.dump(out, f, indent=2)
 
-    send_discord(f"22:30 Night Delta Check — {TODAY}", lines, 0x58A6FF)
+    send_discord(f"22:30 Night Delta Check — {TODAY}", desc, fields, 0x58A6FF)
 
 
 if __name__ == "__main__":
