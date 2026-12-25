@@ -42,3 +42,4 @@ date,pick_id,sport,matchup,market,selection,model_prob,market_prob,edge_pct,unit
 2026-12-25,20261225-NBA-02,NBA,Philadelphia 76ers @ Los Angeles Lakers,ML,Los Angeles Lakers ML,0.5367,0.5132,2.35,1.2,PENDING,,PENDING,
 2026-12-25,20261225-NBA-01,NBA,Miami Heat @ Boston Celtics,SPREAD,Boston Celtics -6.5,0.5392,0.5192,2.0,1.04,PENDING,,PENDING,
 2026-12-25,20261225-NBA-03,NBA,Oklahoma City Thunder @ Minnesota Timberwolves,SPREAD,Minnesota Timberwolves -4.5,0.5438,0.5238,2.0,1.05,PENDING,,PENDING,
+2026-12-25,20261225-NFL-01,NFL,Green Bay Packers @ Chicago Bears,ML,Chicago Bears ML,0.6211,0.5996,2.14,1.35,PENDING,,PENDING,
