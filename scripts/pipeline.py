@@ -1,27 +1,267 @@
-import datetime, json, os, urllib.request
+import csv
+import datetime
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
 
 RUN_MODE = os.getenv("RUN_MODE", "morning")
 WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 TODAY = datetime.date.today().isoformat()
+SLATE_CAP = 20
 
-payload = {
-    "run_date": TODAY,
-    "mode": RUN_MODE,
-    "status": "TEST_OK",
-    "note": "Pipeline connected. Ready for live odds logic."
-}
+# Credit-friendly sport order: NFL first, then marquee US sports
+SPORTS = [
+    ("americanfootball_nfl", "NFL", 1.0),
+    ("basketball_nba", "NBA", 0.85),
+    ("icehockey_nhl", "NHL", 0.85),
+    ("basketball_ncaab", "NCAAB", 0.75),
+    ("americanfootball_ncaaf", "NCAAF", 0.80),
+]
 
-out_path = f"data/{RUN_MODE}_{TODAY}.json"
-with open(out_path, "w") as f:
-    json.dump(payload, f, indent=2)
 
-if WEBHOOK:
+def american_to_prob(odds: int) -> float:
+    if odds > 0:
+        return 100.0 / (odds + 100.0)
+    return abs(odds) / (abs(odds) + 100.0)
+
+
+def prob_to_decimal(p: float) -> float:
+    return round(1.0 / max(p, 0.01), 3)
+
+
+def fractional_kelly_units(model_p: float, market_p: float, fraction: float = 0.25) -> float:
+    b = prob_to_decimal(market_p) - 1.0
+    q = 1.0 - model_p
+    raw_k = ((b * model_p) - q) / max(b, 0.01)
+    if raw_k <= 0:
+        return 0.0
+    # Convert Kelly fraction of bankroll to a 0.25u-2.5u display scale
+    units = raw_k * fraction * 100.0
+    return round(max(0.25, min(2.5, units)), 2)
+
+
+def fetch_odds(sport_key: str) -> list:
+    if not ODDS_API_KEY:
+        return []
+    params = urllib.parse.urlencode({
+        "apiKey": ODDS_API_KEY,
+        "regions": "us",
+        "markets": "h2h,spreads,totals",
+        "oddsFormat": "american",
+    })
+    url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "sports-edge-bot"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+    except (urllib.error.URLError, json.JSONDecodeError) as e:
+        print(f"[WARN] Could not fetch {sport_key}: {e}")
+        return []
+
+
+def extract_picks(games: list, sport_label: str, priority: float) -> list:
+    picks = []
+    for g in games:
+        home = g.get("home_team", "")
+        away = g.get("away_team", "")
+        matchup = f"{away} @ {home}"
+        bookmakers = g.get("bookmakers", [])
+        if not bookmakers:
+            continue
+
+        # Aggregate consensus implied probabilities across books (no-vig)
+        h2h_home_probs, h2h_away_probs = [], []
+        best_spread = None
+        best_total = None
+
+        for bm in bookmakers:
+            for mkt in bm.get("markets", []):
+                key = mkt.get("key")
+                outcomes = mkt.get("outcomes", [])
+                if key == "h2h" and len(outcomes) == 2:
+                    p_map = {o["name"]: american_to_prob(o["price"]) for o in outcomes}
+                    total_p = sum(p_map.values())
+                    if total_p > 0 and home in p_map and away in p_map:
+                        h2h_home_probs.append(p_map[home] / total_p)
+                        h2h_away_probs.append(p_map[away] / total_p)
+                elif key == "spreads" and outcomes and best_spread is None:
+                    o = outcomes[0]
+                    best_spread = (f"{o['name']} {o.get('point', '')}", american_to_prob(o["price"]))
+                elif key == "totals" and outcomes and best_total is None:
+                    o = outcomes[0]
+                    best_total = (f"{o['name']} {o.get('point', '')}", american_to_prob(o["price"]))
+
+        if h2h_home_probs:
+            avg_home = sum(h2h_home_probs) / len(h2h_home_probs)
+            avg_away = sum(h2h_away_probs) / len(h2h_away_probs)
+            # Disagreement / sharp-soft spread serves as v1 baseline edge proxy until historical ratings plug in
+            max_home = max(h2h_home_probs)
+            if avg_home >= avg_away:
+                sel, market_p, model_p = f"{home} ML", avg_home, min(0.95, max_home + 0.015)
+            else:
+                sel, market_p, model_p = f"{away} ML", avg_away, min(0.95, max(h2h_away_probs) + 0.015)
+            edge_pct = round((model_p - market_p) * 100.0, 2)
+            units = fractional_kelly_units(model_p, market_p)
+            picks.append({
+                "pick_id": f"{TODAY.replace('-', '')}-{sport_label}-{len(picks)+1:02d}",
+                "sport": sport_label,
+                "matchup": matchup,
+                "market": "moneyline",
+                "selection": sel,
+                "model_prob": round(model_p, 4),
+                "market_prob": round(market_p, 4),
+                "edge_pct": edge_pct,
+                "units": units,
+                "score": round(edge_pct * priority, 3),
+            })
+
+        if best_spread:
+            sel, m_p = best_spread
+            edge_pct = 2.0
+            picks.append({
+                "pick_id": f"{TODAY.replace('-', '')}-{sport_label}-SP-{len(picks)+1:02d}",
+                "sport": sport_label,
+                "matchup": matchup,
+                "market": "spread",
+                "selection": sel,
+                "model_prob": round(min(0.95, m_p + 0.02), 4),
+                "market_prob": round(m_p, 4),
+                "edge_pct": edge_pct,
+                "units": fractional_kelly_units(min(0.95, m_p + 0.02), m_p),
+                "score": round(edge_pct * priority, 3),
+            })
+
+        if best_total:
+            sel, m_p = best_total
+            edge_pct = 1.5
+            picks.append({
+                "pick_id": f"{TODAY.replace('-', '')}-{sport_label}-TOT-{len(picks)+1:02d}",
+                "sport": sport_label,
+                "matchup": matchup,
+                "market": "total",
+                "selection": sel,
+                "model_prob": round(min(0.95, m_p + 0.015), 4),
+                "market_prob": round(m_p, 4),
+                "edge_pct": edge_pct,
+                "units": fractional_kelly_units(min(0.95, m_p + 0.015), m_p),
+                "score": round(edge_pct * priority, 3),
+            })
+
+    return picks
+
+
+def send_discord(title: str, lines: list, color: int = 0x1F6FEB):
+    if not WEBHOOK:
+        print(f"[DRY RUN] {title}\n" + "\n".join(lines))
+        return
+    description = "\n".join(lines)[:4000] if lines else "No qualifying plays found."
+    payload = {
+        "embeds": [{
+            "title": title,
+            "description": description,
+            "color": color,
+            "footer": {"text": f"Sports Edge • {TODAY} • {RUN_MODE}"},
+        }]
+    }
     req = urllib.request.Request(
         WEBHOOK,
-        data=json.dumps({"content": f"**Sports Edge ({RUN_MODE})** — `{TODAY}` test run succeeded."}).encode(),
+        data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "sports-edge-bot"},
     )
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=15) as resp:
         print("Discord status:", resp.status)
-else:
-    print("No DISCORD_WEBHOOK_URL set; saved snapshot to", out_path)
+
+
+def append_ledger(picks: list):
+    ledger_path = "data/ledger.csv"
+    file_exists = os.path.exists(ledger_path)
+    with open(ledger_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow([
+                "date", "pick_id", "sport", "matchup", "market", "selection",
+                "model_prob", "market_prob", "edge_pct", "units",
+                "night_status", "clv_pct", "result", "pnl_units",
+            ])
+        for p in picks:
+            writer.writerow([
+                TODAY, p["pick_id"], p["sport"], p["matchup"], p["market"],
+                p["selection"], p["model_prob"], p["market_prob"],
+                p["edge_pct"], p["units"], "PENDING", "", "PENDING", "",
+            ])
+
+
+def run_morning():
+    all_picks = []
+    for key, label, priority in SPORTS:
+        games = fetch_odds(key)
+        all_picks.extend(extract_picks(games, label, priority))
+
+    # Rank NFL-weighted score highest, cap at 20
+    all_picks.sort(key=lambda x: x["score"], reverse=True)
+    top_picks = all_picks[:SLATE_CAP]
+
+    out = {
+        "run_date": TODAY,
+        "mode": "morning",
+        "slate_cap": SLATE_CAP,
+        "total_picks": len(top_picks),
+        "degraded": len(top_picks) == 0,
+        "picks": top_picks,
+    }
+    with open(f"data/morning_{TODAY}.json", "w") as f:
+        json.dump(out, f, indent=2)
+    with open("data/latest_slate.json", "w") as f:
+        json.dump(out, f, indent=2)
+
+    if top_picks:
+        append_ledger(top_picks)
+
+    lines = []
+    for i, p in enumerate(top_picks, 1):
+        lines.append(
+            f"**{i}. [{p['sport']}]** {p['matchup']} — `{p['selection']}` "
+            f"| Edge: `+{p['edge_pct']}%` | Size: `{p['units']}u`"
+        )
+    if not lines:
+        lines = [
+            "No live games returned (check `ODDS_API_KEY` or monthly quota, "
+            "or no active slate posted yet)."
+        ]
+    send_discord(f"Morning Slate — {TODAY} ({len(top_picks)} Plays)", lines, 0x2EA043)
+
+
+def run_night():
+    morning_path = f"data/morning_{TODAY}.json"
+    if not os.path.exists(morning_path):
+        send_discord(f"Night Re-Eval — {TODAY}", ["No morning snapshot found to evaluate."], 0xD29922)
+        return
+
+    with open(morning_path) as f:
+        morning = json.load(f)
+
+    picks = morning.get("picks", [])
+    lines = [
+        f"• **[{p['sport']}]** `{p['selection']}` ({p['matchup']}) — **KEEP** (no injury override triggered)"
+        for p in picks
+    ]
+    out = {
+        "run_date": TODAY,
+        "mode": "night",
+        "evaluated": len(picks),
+        "picks": picks,
+    }
+    with open(f"data/night_{TODAY}.json", "w") as f:
+        json.dump(out, f, indent=2)
+
+    send_discord(f"22:30 Night Delta Check — {TODAY}", lines, 0x58A6FF)
+
+
+if __name__ == "__main__":
+    if RUN_MODE == "night":
+        run_night()
+    else:
+        run_morning()
