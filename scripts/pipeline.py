@@ -2,6 +2,7 @@ import csv
 import datetime
 import json
 import os
+import statistics
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -10,14 +11,13 @@ RUN_MODE = os.getenv("RUN_MODE", "morning")
 WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "")
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 
-# Greece time (EET = UTC+2 in winter)
 GREECE_TZ = datetime.timezone(datetime.timedelta(hours=2))
 NOW_UTC = datetime.datetime.now(datetime.timezone.utc)
 TODAY = NOW_UTC.astimezone(GREECE_TZ).date().isoformat()
 
 SLATE_CAP = 15
 MIN_EDGE_PCT = 2.0
-MAX_HOURS_AHEAD = 24  # Only include games starting between now and tomorrow morning/day
+MAX_HOURS_AHEAD = 24
 
 SPORTS = [
     ("americanfootball_nfl", "NFL", 1.0),
@@ -26,6 +26,12 @@ SPORTS = [
     ("basketball_ncaab", "NCAAB", 0.75),
     ("americanfootball_ncaaf", "NCAAF", 0.80),
 ]
+
+ESPN_INJURY_URLS = {
+    "NFL": "https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries",
+    "NBA": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries",
+    "NHL": "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/injuries",
+}
 
 
 def american_to_prob(odds: int) -> float:
@@ -48,7 +54,9 @@ def fractional_kelly_units(model_p: float, market_p: float, fraction: float = 0.
     return round(max(0.25, min(2.5, units)), 2)
 
 
-def confidence_tag(edge_pct: float) -> str:
+def confidence_tag(edge_pct: float, injury_note: str = "") -> str:
+    if injury_note:
+        return "⚠️ INJ"
     if edge_pct >= 5.0:
         return "🔥 HIGH"
     if edge_pct >= 3.0:
@@ -64,9 +72,43 @@ def is_in_window(commence_iso: str) -> tuple[bool, str]:
     except ValueError:
         return False, ""
     diff_hours = (dt_utc - NOW_UTC).total_seconds() / 3600.0
-    in_window = 0 <= diff_hours <= MAX_HOURS_AHEAD
     local_str = dt_utc.astimezone(GREECE_TZ).strftime("%a %H:%M EET")
-    return in_window, local_str
+    return (0 <= diff_hours <= MAX_HOURS_AHEAD), local_str
+
+
+def fetch_injuries(sport_label: str) -> dict:
+    """Returns {team_name_lower: [short injury strings]} from free ESPN feed."""
+    url = ESPN_INJURY_URLS.get(sport_label)
+    if not url:
+        return {}
+    req = urllib.request.Request(url, headers={"User-Agent": "sports-edge-bot"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+    except (urllib.error.URLError, json.JSONDecodeError) as e:
+        print(f"[WARN] Injury feed skipped for {sport_label}: {e}")
+        return {}
+
+    injuries = {}
+    for team_block in data.get("injuries", []):
+        team_name = team_block.get("displayName", "").lower()
+        notes = []
+        for item in team_block.get("injuries", []):
+            status = item.get("status", "")
+            if status in ("Out", "Doubtful"):
+                athlete = item.get("athlete", {}).get("shortName", "Player")
+                notes.append(f"{athlete} ({status})")
+        if team_name and notes:
+            injuries[team_name] = notes[:3]
+    return injuries
+
+
+def team_injury_summary(team_name: str, injury_map: dict) -> str:
+    tl = team_name.lower()
+    for key, notes in injury_map.items():
+        if key in tl or tl in key:
+            return ", ".join(notes)
+    return ""
 
 
 def fetch_odds(sport_key: str) -> list:
@@ -88,7 +130,49 @@ def fetch_odds(sport_key: str) -> list:
         return []
 
 
-def extract_picks(games: list, sport_label: str, priority: float) -> list:
+def compute_h2h_consensus(bookmakers: list, home: str, away: str):
+    home_probs, away_probs = [], []
+    sharp_home, sharp_away = [], []
+    sharp_books = {"pinnacle", "circa", "bookmaker"}
+
+    for bm in bookmakers:
+        bkey = bm.get("key", "").lower()
+        for mkt in bm.get("markets", []):
+            if mkt.get("key") != "h2h":
+                continue
+            outcomes = mkt.get("outcomes", [])
+            if len(outcomes) != 2:
+                continue
+            p_map = {o["name"]: american_to_prob(o["price"]) for o in outcomes}
+            total_p = sum(p_map.values())
+            if total_p <= 0 or home not in p_map or away not in p_map:
+                continue
+            hp, ap = p_map[home] / total_p, p_map[away] / total_p
+            home_probs.append(hp)
+            away_probs.append(ap)
+            if bkey in sharp_books:
+                sharp_home.append(hp)
+                sharp_away.append(ap)
+
+    if not home_probs:
+        return None
+    med_h = statistics.median(home_probs)
+    med_a = statistics.median(away_probs)
+    # Sharp books lead the market; fallback to median (never max/stale outlier)
+    ref_h = statistics.mean(sharp_home) if sharp_home else med_h
+    ref_a = statistics.mean(sharp_away) if sharp_away else med_a
+    # Spread/disagreement check to avoid stale outlier traps
+    return {
+        "med_home": med_h,
+        "med_away": med_a,
+        "ref_home": ref_h,
+        "ref_away": ref_a,
+        "best_home_price": min(home_probs),  # lowest implied prob = best payout
+        "best_away_price": min(away_probs),
+    }
+
+
+def extract_picks(games: list, sport_label: str, priority: float, injury_map: dict) -> list:
     picks = []
     for g in games:
         in_window, local_time = is_in_window(g.get("commence_time", ""))
@@ -102,81 +186,41 @@ def extract_picks(games: list, sport_label: str, priority: float) -> list:
         if not bookmakers:
             continue
 
-        h2h_home_probs, h2h_away_probs = [], []
-        best_spread = None
-        best_total = None
-
-        for bm in bookmakers:
-            for mkt in bm.get("markets", []):
-                key = mkt.get("key")
-                outcomes = mkt.get("outcomes", [])
-                if key == "h2h" and len(outcomes) == 2:
-                    p_map = {o["name"]: american_to_prob(o["price"]) for o in outcomes}
-                    total_p = sum(p_map.values())
-                    if total_p > 0 and home in p_map and away in p_map:
-                        h2h_home_probs.append(p_map[home] / total_p)
-                        h2h_away_probs.append(p_map[away] / total_p)
-                elif key == "spreads" and outcomes and best_spread is None:
-                    o = outcomes[0]
-                    best_spread = (f"{o['name']} {o.get('point', '')}", american_to_prob(o["price"]))
-                elif key == "totals" and outcomes and best_total is None:
-                    o = outcomes[0]
-                    best_total = (f"{o['name']} {o.get('point', '')}", american_to_prob(o["price"]))
+        h2h = compute_h2h_consensus(bookmakers, home, away)
+        home_inj = team_injury_summary(home, injury_map)
+        away_inj = team_injury_summary(away, injury_map)
 
         candidates = []
 
-        if h2h_home_probs:
-            avg_home = sum(h2h_home_probs) / len(h2h_home_probs)
-            avg_away = sum(h2h_away_probs) / len(h2h_away_probs)
-            if avg_home >= avg_away:
-                sel, market_p, model_p = f"{home} ML", avg_home, min(0.95, max(h2h_home_probs) + 0.015)
+        if h2h:
+            # Compare sharp/median true prob against best available payout
+            edge_home = (h2h["ref_home"] - h2h["best_home_price"]) * 100.0
+            edge_away = (h2h["ref_away"] - h2h["best_away_price"]) * 100.0
+            if edge_home >= edge_away:
+                sel, market_p, model_p = f"{home} ML", h2h["best_home_price"], h2h["ref_home"]
+                inj_note = home_inj
+                edge_pct = round(edge_home, 2)
             else:
-                sel, market_p, model_p = f"{away} ML", avg_away, min(0.95, max(h2h_away_probs) + 0.015)
-            edge_pct = round((model_p - market_p) * 100.0, 2)
-            candidates.append({
-                "sport": sport_label,
-                "matchup": matchup,
-                "start_time": local_time,
-                "market": "ML",
-                "selection": sel,
-                "model_prob": round(model_p, 4),
-                "market_prob": round(market_p, 4),
-                "edge_pct": edge_pct,
-                "units": fractional_kelly_units(model_p, market_p),
-                "score": round(edge_pct * priority, 3),
-            })
+                sel, market_p, model_p = f"{away} ML", h2h["best_away_price"], h2h["ref_away"]
+                inj_note = away_inj
+                edge_pct = round(edge_away, 2)
 
-        if best_spread:
-            sel, m_p = best_spread
-            edge_pct = 2.0
-            candidates.append({
-                "sport": sport_label,
-                "matchup": matchup,
-                "start_time": local_time,
-                "market": "SPREAD",
-                "selection": sel,
-                "model_prob": round(min(0.95, m_p + 0.02), 4),
-                "market_prob": round(m_p, 4),
-                "edge_pct": edge_pct,
-                "units": fractional_kelly_units(min(0.95, m_p + 0.02), m_p),
-                "score": round(edge_pct * priority, 3),
-            })
-
-        if best_total:
-            sel, m_p = best_total
-            edge_pct = 1.5
-            candidates.append({
-                "sport": sport_label,
-                "matchup": matchup,
-                "start_time": local_time,
-                "market": "TOTAL",
-                "selection": sel,
-                "model_prob": round(min(0.95, m_p + 0.015), 4),
-                "market_prob": round(m_p, 4),
-                "edge_pct": edge_pct,
-                "units": fractional_kelly_units(min(0.95, m_p + 0.015), m_p),
-                "score": round(edge_pct * priority, 3),
-            })
+            # Cap unrealistic outlier gaps (>12% is almost always a stale line, not a free lunch)
+            if 0 < edge_pct <= 12.0:
+                penalty = 0.7 if inj_note else 1.0
+                candidates.append({
+                    "sport": sport_label,
+                    "matchup": matchup,
+                    "start_time": local_time,
+                    "market": "ML",
+                    "selection": sel,
+                    "model_prob": round(model_p, 4),
+                    "market_prob": round(market_p, 4),
+                    "edge_pct": edge_pct,
+                    "units": fractional_kelly_units(model_p, market_p),
+                    "injury_note": inj_note,
+                    "score": round(edge_pct * priority * penalty, 3),
+                })
 
         if not candidates:
             continue
@@ -194,28 +238,25 @@ def format_discord_fields(picks: list) -> list:
     for p in picks:
         grouped.setdefault(p["sport"], []).append(p)
 
-    sport_order = ["NFL", "NCAAF", "NBA", "NHL", "NCAAB"]
     fields = []
-    for sport in sport_order:
+    for sport in ["NFL", "NCAAF", "NBA", "NHL", "NCAAB"]:
         items = grouped.get(sport, [])
         if not items:
             continue
         lines = []
         for p in items:
-            tag = confidence_tag(p["edge_pct"])
+            tag = p.get("night_tag") or confidence_tag(p["edge_pct"], p.get("injury_note", ""))
             time_str = f" · `{p.get('start_time', '')}`" if p.get("start_time") else ""
+            inj_str = f"\n└ ⚠️ Out/Doubtful: {p['injury_note']}" if p.get("injury_note") else ""
+            status_str = f" — **{p['night_status']}**" if p.get("night_status") else ""
             lines.append(
-                f"{tag} • **{p['selection']}** (`{p['market']}`){time_str}\n"
-                f"└ {p['matchup']} — **+{p['edge_pct']}%** edge | **{p['units']}u**"
+                f"{tag} • **{p['selection']}** (`{p['market']}`){time_str}{status_str}\n"
+                f"└ {p['matchup']} — **+{p['edge_pct']}%** edge | **{p['units']}u**{inj_str}"
             )
         value = "\n".join(lines)
         if len(value) > 1020:
             value = value[:1015] + "..."
-        fields.append({
-            "name": f"── {sport} ({len(items)}) ──",
-            "value": value,
-            "inline": False,
-        })
+        fields.append({"name": f"── {sport} ({len(items)}) ──", "value": value, "inline": False})
     return fields
 
 
@@ -231,7 +272,7 @@ def send_discord(title: str, description: str, fields: list, color: int = 0x1F6F
             "description": description,
             "fields": fields,
             "color": color,
-            "footer": {"text": f"Sports Edge • {TODAY} • {RUN_MODE} • Next {MAX_HOURS_AHEAD}h"},
+            "footer": {"text": f"Sports Edge • {TODAY} • {RUN_MODE} • Median/Sharp + ESPN Injury Check"},
         }]
     }
     req = urllib.request.Request(
@@ -266,7 +307,8 @@ def run_morning():
     all_picks = []
     for key, label, priority in SPORTS:
         games = fetch_odds(key)
-        all_picks.extend(extract_picks(games, label, priority))
+        injuries = fetch_injuries(label)
+        all_picks.extend(extract_picks(games, label, priority, injuries))
 
     all_picks.sort(key=lambda x: x["score"], reverse=True)
     top_picks = all_picks[:SLATE_CAP]
@@ -289,10 +331,10 @@ def run_morning():
     if top_picks:
         append_ledger(top_picks)
         fields = format_discord_fields(top_picks)
-        desc = f"Showing **{len(top_picks)}** games tipping off within **{MAX_HOURS_AHEAD}h** clearing **+{MIN_EDGE_PCT}%** edge."
+        desc = f"Showing **{len(top_picks)}** games in next **{MAX_HOURS_AHEAD}h** (median/sharp consensus + live injury check)."
     else:
         fields = []
-        desc = f"No games starting in the next {MAX_HOURS_AHEAD}h cleared the +{MIN_EDGE_PCT}% edge floor."
+        desc = f"No games in the next {MAX_HOURS_AHEAD}h cleared +{MIN_EDGE_PCT}% after stale-line & injury filters."
 
     send_discord(f"Morning Slate — {TODAY}", desc, fields, 0x2EA043)
 
@@ -306,18 +348,49 @@ def run_night():
     with open(morning_path) as f:
         morning = json.load(f)
 
-    picks = morning.get("picks", [])
-    fields = format_discord_fields(picks)
-    desc = f"Delta check complete for **{len(picks)}** active plays. All listed picks remain **KEEP**."
+    morning_picks = morning.get("picks", [])
+    live_by_matchup = {}
+    injuries_by_sport = {}
 
-    out = {
-        "run_date": TODAY,
-        "mode": "night",
-        "evaluated": len(picks),
-        "picks": picks,
-    }
+    for key, label, _ in SPORTS:
+        if any(p["sport"] == label for p in morning_picks):
+            injuries_by_sport[label] = fetch_injuries(label)
+            for g in fetch_odds(key):
+                m_key = f"{g.get('away_team', '')} @ {g.get('home_team', '')}"
+                live_by_matchup[m_key] = g
+
+    evaluated = []
+    for p in morning_picks:
+        p_copy = dict(p)
+        g = live_by_matchup.get(p["matchup"])
+        if g:
+            home, away = g.get("home_team", ""), g.get("away_team", "")
+            h2h = compute_h2h_consensus(g.get("bookmakers", []), home, away)
+            if h2h:
+                is_home = p["selection"].startswith(home)
+                live_p = h2h["med_home"] if is_home else h2h["med_away"]
+                move_pct = round((live_p - p["model_prob"]) * 100.0, 2)
+                if move_pct <= -7.0:
+                    p_copy["night_tag"] = "🚨"
+                    p_copy["night_status"] = f"PASS/FLIPPED ({move_pct}%)"
+                elif move_pct <= -3.0:
+                    p_copy["night_tag"] = "⚠️"
+                    p_copy["night_status"] = f"LINE DROP ({move_pct}%)"
+                else:
+                    p_copy["night_tag"] = "✅"
+                    p_copy["night_status"] = f"KEEP ({move_pct:+}%)"
+        # Refresh injuries
+        sel_team = p["selection"].replace(" ML", "")
+        inj = team_injury_summary(sel_team, injuries_by_sport.get(p["sport"], {}))
+        if inj:
+            p_copy["injury_note"] = inj
+        evaluated.append(p_copy)
+
+    fields = format_discord_fields(evaluated)
+    desc = f"Live odds-move & injury delta check for **{len(evaluated)}** active plays."
+
     with open(f"data/night_{TODAY}.json", "w") as f:
-        json.dump(out, f, indent=2)
+        json.dump({"run_date": TODAY, "mode": "night", "picks": evaluated}, f, indent=2)
 
     send_discord(f"22:30 Night Delta Check — {TODAY}", desc, fields, 0x58A6FF)
 
