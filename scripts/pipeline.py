@@ -16,8 +16,8 @@ NOW_UTC = datetime.datetime.now(datetime.timezone.utc)
 TODAY = NOW_UTC.astimezone(GREECE_TZ).date().isoformat()
 
 SLATE_CAP = 15
-MIN_EDGE_PCT = 2.0
-MAX_HOURS_AHEAD = 24
+MIN_EDGE_PCT = 0.5
+MAX_HOURS_AHEAD = 36
 
 SPORTS = [
     ("americanfootball_nfl", "NFL", 1.0),
