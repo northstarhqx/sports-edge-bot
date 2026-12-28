@@ -71,9 +71,16 @@ def is_in_window(commence_iso: str) -> tuple[bool, str]:
         dt_utc = datetime.datetime.fromisoformat(commence_iso.replace("Z", "+00:00"))
     except ValueError:
         return False, ""
-    diff_hours = (dt_utc - NOW_UTC).total_seconds() / 3600.0
-    local_str = dt_utc.astimezone(GREECE_TZ).strftime("%a %H:%M EET")
-    return (0 <= diff_hours <= MAX_HOURS_AHEAD), local_str
+    now_local = NOW_UTC.astimezone(GREECE_TZ)
+    tomorrow_date = now_local.date() + datetime.timedelta(days=1)
+    cutoff_local = datetime.datetime(
+        tomorrow_date.year, tomorrow_date.month, tomorrow_date.day,
+        6, 0, 0, tzinfo=GREECE_TZ
+    )
+    dt_local = dt_utc.astimezone(GREECE_TZ)
+    in_window = now_local <= dt_local <= cutoff_local
+    local_str = dt_local.strftime("%a %H:%M EET")
+    return in_window, local_str
 
 
 def fetch_injuries(sport_label: str) -> dict:
