@@ -72,7 +72,7 @@ def is_in_window(commence_iso: str) -> tuple[bool, str]:
     except ValueError:
         return False, ""
     now_local = NOW_UTC.astimezone(GREECE_TZ)
-    tomorrow_date = now_local.date() + datetime.timedelta(days=1)
+    tomorrow_date = now_local.date() if now_local.hour < 6 else now_local.date() + datetime.timedelta(days=1)
     cutoff_local = datetime.datetime(
         tomorrow_date.year, tomorrow_date.month, tomorrow_date.day,
         6, 0, 0, tzinfo=GREECE_TZ
