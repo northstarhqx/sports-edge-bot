@@ -17,6 +17,7 @@ TODAY = NOW_UTC.astimezone(GREECE_TZ).date().isoformat()
 
 SLATE_CAP = 15
 MIN_EDGE_PCT = 0.5
+MIN_MODEL_PROB = 0.35  # Block massive longshots (e.g. +27 underdogs)
 MAX_HOURS_AHEAD = 36
 
 SPORTS = [
@@ -213,7 +214,7 @@ def extract_picks(games: list, sport_label: str, priority: float, injury_map: di
                 edge_pct = round(edge_away, 2)
 
             # Cap unrealistic outlier gaps (>12% is almost always a stale line, not a free lunch)
-            if 0 < edge_pct <= 12.0:
+            if 0 < edge_pct <= 12.0 and model_p >= MIN_MODEL_PROB:
                 penalty = 0.7 if inj_note else 1.0
                 candidates.append({
                     "sport": sport_label,
