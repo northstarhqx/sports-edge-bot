@@ -269,3 +269,5 @@ date,pick_id,sport,matchup,market,selection,model_prob,market_prob,edge_pct,unit
 2026-12-31,20261231-NCAAB-12,NCAAB,Cal Poly Mustangs @ UC Riverside Highlanders,ML,Cal Poly Mustangs ML,0.4935,0.4764,1.71,0.82,PENDING,,PENDING,
 2026-12-31,20261231-NCAAB-22,NCAAB,UC Santa Barbara Gauchos @ Cal Baptist Lancers,ML,UC Santa Barbara Gauchos ML,0.7719,0.7548,1.71,1.75,PENDING,,PENDING,
 2026-12-31,20261231-NCAAB-13,NCAAB,Marquette Golden Eagles @ Creighton Bluejays,ML,Creighton Bluejays ML,0.5676,0.5507,1.7,0.94,PENDING,,PENDING,
+2027-01-01,20270101-NBA-01,NBA,New York Knicks @ Phoenix Suns,ML,Phoenix Suns ML,0.4783,0.467,1.13,0.52,PENDING,,PENDING,
+2027-01-01,20270101-NHL-01,NHL,New York Rangers @ Dallas Stars,ML,New York Rangers ML,0.4486,0.4372,1.13,0.5,PENDING,,PENDING,

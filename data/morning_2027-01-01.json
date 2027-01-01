@@ -1,0 +1,39 @@
+{
+  "run_date": "2027-01-01",
+  "mode": "morning",
+  "slate_cap": 15,
+  "min_edge_pct": 0.5,
+  "max_hours_ahead": 36,
+  "total_picks": 2,
+  "degraded": false,
+  "picks": [
+    {
+      "sport": "NBA",
+      "matchup": "New York Knicks @ Phoenix Suns",
+      "start_time": "Fri 04:11 EET",
+      "market": "ML",
+      "selection": "Phoenix Suns ML",
+      "model_prob": 0.4783,
+      "market_prob": 0.467,
+      "edge_pct": 1.13,
+      "units": 0.52,
+      "injury_note": "",
+      "score": 0.96,
+      "pick_id": "20270101-NBA-01"
+    },
+    {
+      "sport": "NHL",
+      "matchup": "New York Rangers @ Dallas Stars",
+      "start_time": "Fri 04:10 EET",
+      "market": "ML",
+      "selection": "New York Rangers ML",
+      "model_prob": 0.4486,
+      "market_prob": 0.4372,
+      "edge_pct": 1.13,
+      "units": 0.5,
+      "injury_note": "",
+      "score": 0.96,
+      "pick_id": "20270101-NHL-01"
+    }
+  ]
+}
