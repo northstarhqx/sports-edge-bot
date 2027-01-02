@@ -1,0 +1,10 @@
+{
+  "run_date": "2027-01-02",
+  "mode": "morning",
+  "slate_cap": 15,
+  "min_edge_pct": 0.5,
+  "max_hours_ahead": 36,
+  "total_picks": 0,
+  "degraded": true,
+  "picks": []
+}
